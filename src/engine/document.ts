@@ -1,7 +1,7 @@
 import { generateNKeysBetween } from 'fractional-indexing';
 import type { ExcalidrawElement, ExcalidrawElbowArrowElement } from '@excalidraw/excalidraw/element/types';
 import type { BinaryFiles } from '@excalidraw/excalidraw/types';
-import { add, shift, fromNumber, sub, toNumber, type Dyadic } from './dyadic';
+import { add, shift, fromNumber, sub, toNumber, compare, type Dyadic } from './dyadic';
 import { homeCamera, type Camera, type Viewport } from './camera';
 
 export type Element = ExcalidrawElement;
@@ -46,14 +46,14 @@ export function cleanElement(element: Element): Element {
   delete customData.__atlasEpoch;
   return result;
 }
-export function captureElement(element: Element, camera: Camera, previous?: WorldElement): WorldElement {
+export function captureElement(element: Element, camera: Camera, previous?: WorldElement, baseline?: Element): WorldElement {
   const e = previous?.e ?? camera.e;
   const s = 2 ** (camera.e - e);
   const canonical = structuredClone({ ...cleanElement(scaleGeometry(element, s)), x: 0, y: 0, index: previous?.element.index ?? null });
   return {
     id: element.id,
-    x: add(camera.x, shift(fromNumber(element.x), camera.e)),
-    y: add(camera.y, shift(fromNumber(element.y), camera.e)),
+    x: previous && baseline ? add(previous.x, shift(sub(fromNumber(element.x), fromNumber(baseline.x)), camera.e)) : add(camera.x, shift(fromNumber(element.x), camera.e)),
+    y: previous && baseline ? add(previous.y, shift(sub(fromNumber(element.y), fromNumber(baseline.y)), camera.e)) : add(camera.y, shift(fromNumber(element.y), camera.e)),
     e, element: canonical, revision: (previous?.revision ?? 0) + 1,
   };
 }
@@ -67,8 +67,12 @@ export function projectElement(record: WorldElement, camera: Camera, epoch: numb
     versionNonce: (record.element.versionNonce + epoch) & 0x7fffffff,
   });
 }
-/** Conservative bounds in native element units, including rotation and decoration. */
+const nativeBoundsCache = new WeakMap<Element, [number, number, number, number]>();
+const worldBoundsCache = new WeakMap<WorldElement, [Dyadic, Dyadic, Dyadic, Dyadic]>();
+const cameraBoundsCache = new WeakMap<Camera, Map<string, [Dyadic, Dyadic, Dyadic, Dyadic]>>();
+/** Canonical records/elements are immutable; never use these caches for mutable SDK elements. */
 export function localBounds(el: Element): [number, number, number, number] {
+  const cached = nativeBoundsCache.get(el); if (cached) return cached;
   const points = 'points' in el && el.points.length ? el.points : [[0, 0], [el.width, el.height]];
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const [x, y] of points) { minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); }
@@ -77,24 +81,39 @@ export function localBounds(el: Element): [number, number, number, number] {
   const hx = ((maxX - minX) * cos + (maxY - minY) * sin) / 2;
   const hy = ((maxX - minX) * sin + (maxY - minY) * cos) / 2;
   const padding = Math.max(el.strokeWidth * 4, el.type === 'arrow' ? 32 : 4);
-  return [cx - hx - padding, cy - hy - padding, cx + hx + padding, cy + hy + padding];
+  const bounds: [number, number, number, number] = [cx - hx - padding, cy - hy - padding, cx + hx + padding, cy + hy + padding];
+  nativeBoundsCache.set(el, bounds); return bounds;
+}
+function worldBounds(record: WorldElement): [Dyadic, Dyadic, Dyadic, Dyadic] {
+  const cached = worldBoundsCache.get(record); if (cached) return cached;
+  const [x1, y1, x2, y2] = localBounds(record.element);
+  const x = (v: number) => add(record.x, shift(fromNumber(v), record.e));
+  const y = (v: number) => add(record.y, shift(fromNumber(v), record.e));
+  const bounds: [Dyadic, Dyadic, Dyadic, Dyadic] = [x(x1), y(y1), x(x2), y(y2)];
+  worldBoundsCache.set(record, bounds); return bounds;
 }
 export function relativeBounds(record: WorldElement, camera: Camera): [number, number, number, number] {
-  const [x1, y1, x2, y2] = localBounds(record.element);
-  const x = (v: number) => toNumber(sub(add(record.x, shift(fromNumber(v), record.e)), camera.x), camera.e);
-  const y = (v: number) => toNumber(sub(add(record.y, shift(fromNumber(v), record.e)), camera.y), camera.e);
-  return [x(x1), y(y1), x(x2), y(y2)];
+  const [x1, y1, x2, y2] = worldBounds(record);
+  return [toNumber(sub(x1, camera.x), camera.e), toNumber(sub(y1, camera.y), camera.e), toNumber(sub(x2, camera.x), camera.e), toNumber(sub(y2, camera.y), camera.e)];
 }
 export function inViewport(record: WorldElement, camera: Camera, viewport: Viewport, padding = 100): boolean {
   if (record.element.isDeleted) return false;
-  const [x1, y1, x2, y2] = relativeBounds(record, camera);
-  const w = viewport.width / (2 * camera.z) + padding, h = viewport.height / (2 * camera.z) + padding;
-  return x2 >= -w && x1 <= w && y2 >= -h && y1 <= h;
+  const key = `${viewport.width}:${viewport.height}:${padding}`;
+  let cache = cameraBoundsCache.get(camera);
+  if (!cache) { cache = new Map(); cameraBoundsCache.set(camera, cache); }
+  let view = cache.get(key);
+  if (!view) {
+    const w = shift(fromNumber(viewport.width / (2 * camera.z) + padding), camera.e), h = shift(fromNumber(viewport.height / (2 * camera.z) + padding), camera.e);
+    view = [sub(camera.x, w), sub(camera.y, h), add(camera.x, w), add(camera.y, h)]; cache.set(key, view);
+  }
+  const [x1, y1, x2, y2] = worldBounds(record);
+  return compare(x2, view[0]) >= 0 && compare(x1, view[2]) <= 0 && compare(y2, view[1]) >= 0 && compare(y1, view[3]) <= 0;
 }
 export function editable(record: WorldElement, camera: Camera): boolean {
   const s = 2 ** (record.e - camera.e), el = record.element;
+  if (s < 1 / 256 || s > 256 || ('fontSize' in el && el.fontSize * s < 1) || Math.max(Math.abs(el.width * s), Math.abs(el.height * s)) >= 100_000) return false;
   const x = toNumber(sub(record.x, camera.x), camera.e), y = toNumber(sub(record.y, camera.y), camera.e);
-  return s >= 1 / 256 && s <= 256 && Math.max(Math.abs(x), Math.abs(y), Math.abs(el.width * s), Math.abs(el.height * s)) < 100_000 && (!('fontSize' in el) || el.fontSize * s >= 1);
+  return Math.max(Math.abs(x), Math.abs(y)) < 100_000;
 }
 export function dependencies(el: Element): string[] {
   return [el.frameId, ...el.boundElements?.map(b => b.id) ?? [],
@@ -103,26 +122,24 @@ export function dependencies(el: Element): string[] {
   ].filter((id): id is string => !!id);
 }
 export function sceneProjection(doc: InfiniteDocument, view: Viewport, epoch: number): Element[] {
-  const loaded = new Set<string>();
-  const groups = new Set<string>();
-  for (const r of doc.records.values()) if (inViewport(r, doc.camera, view) && editable(r, doc.camera)) {
-    loaded.add(r.id); r.element.groupIds.forEach(g => groups.add(g));
+  const loaded = new Set<string>(), groups = new Set<string>();
+  const eligible = new Map<string, WorldElement>(), groupMembers = new Map<string, string[]>(), frameChildren = new Map<string, string[]>();
+  const queue: string[] = [];
+  const enqueue = (id: string) => { if (eligible.has(id) && !loaded.has(id)) { loaded.add(id); queue.push(id); } };
+  for (const r of doc.records.values()) {
+    if (r.element.isDeleted || !editable(r, doc.camera)) continue;
+    eligible.set(r.id, r);
+    for (const g of r.element.groupIds) { const members = groupMembers.get(g) ?? []; members.push(r.id); groupMembers.set(g, members); }
+    if (r.element.frameId) { const children = frameChildren.get(r.element.frameId) ?? []; children.push(r.id); frameChildren.set(r.element.frameId, children); }
+    if (inViewport(r, doc.camera, view)) { enqueue(r.id); r.element.groupIds.forEach(g => groups.add(g)); }
   }
-  // Load dependencies and group/frame peers where representable. Far-away targets stay canonical.
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const r of doc.records.values()) {
-      if (r.element.isDeleted || !editable(r, doc.camera)) continue;
-      if (loaded.has(r.id)) {
-        for (const id of dependencies(r.element)) {
-          const dependency = doc.records.get(id);
-          if (dependency && !dependency.element.isDeleted && editable(dependency, doc.camera) && !loaded.has(id)) { loaded.add(id); changed = true; }
-        }
-      } else if (r.element.groupIds.some(g => groups.has(g)) || (r.element.frameId && loaded.has(r.element.frameId))) {
-        loaded.add(r.id); changed = true;
-      }
-    }
+  // Only groups of visible seeds expand, as before; dependencies/frame children
+  // then use a work queue. Every eligible record/edge is visited a bounded number of times.
+  for (const group of groups) for (const id of groupMembers.get(group) ?? []) enqueue(id);
+  for (let i = 0; i < queue.length; i++) {
+    const r = eligible.get(queue[i])!;
+    for (const id of dependencies(r.element)) enqueue(id);
+    for (const id of frameChildren.get(r.id) ?? []) enqueue(id);
   }
   const records = [...doc.records.values()].filter(r => loaded.has(r.id));
   // The Map is canonical z-order. SDK indices are projection-local bookkeeping;

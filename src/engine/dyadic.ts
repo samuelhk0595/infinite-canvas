@@ -5,6 +5,12 @@ export interface Dyadic { n: bigint; e: number }
 export const ZERO: Dyadic = Object.freeze({ n: 0n, e: 0 });
 export const MAX_BITS = 2_000_000;
 const bits = (n: bigint) => (n < 0n ? -n : n).toString(2).length;
+const lengths = new WeakMap<Dyadic, { n: bigint; bits: number }>();
+function bitLength(a: Dyadic): number {
+  const cached = lengths.get(a);
+  if (cached?.n === a.n) return cached.bits;
+  const count = bits(a.n); lengths.set(a, { n: a.n, bits: count }); return count;
+}
 
 export function dyadic(n: bigint, e = 0): Dyadic {
   if (!Number.isSafeInteger(e)) throw new Error('Expoente fora da capacidade de representação.');
@@ -12,8 +18,9 @@ export function dyadic(n: bigint, e = 0): Dyadic {
   // Chunk normalization matters for long exact cancellation chains.
   while ((n & 0xffffffffn) === 0n) { n >>= 32n; e += 32; }
   while ((n & 1n) === 0n) { n >>= 1n; e++; }
-  if (!Number.isSafeInteger(e) || bits(n) > MAX_BITS) throw new Error('Orçamento de precisão excedido; o documento foi preservado.');
-  return { n, e };
+  const count = bits(n);
+  if (!Number.isSafeInteger(e) || count > MAX_BITS) throw new Error('Orçamento de precisão excedido; o documento foi preservado.');
+  const result = { n, e }; lengths.set(result, { n, bits: count }); return result;
 }
 const buffer = new DataView(new ArrayBuffer(8));
 export function fromNumber(value: number): Dyadic {
@@ -28,14 +35,22 @@ export function fromNumber(value: number): Dyadic {
   return dyadic(mantissa, exponent ? exponent - 1023 - 52 : -1074);
 }
 export function shift(a: Dyadic, e: number): Dyadic {
-  return a.n === 0n ? ZERO : dyadic(a.n, a.e + e);
+  if (!a.n) return ZERO;
+  const exponent = a.e + e;
+  if (!Number.isSafeInteger(exponent)) throw new Error('Expoente fora da capacidade de representação.');
+  if ((a.n & 1n) === 0n) return dyadic(a.n, exponent);
+  const count = bitLength(a);
+  if (count > MAX_BITS) throw new Error('Orçamento de precisão excedido; o documento foi preservado.');
+  const result = { n: a.n, e: exponent }; lengths.set(result, { n: a.n, bits: count }); return result;
 }
-export function neg(a: Dyadic): Dyadic { return { n: -a.n, e: a.e }; }
+export function neg(a: Dyadic): Dyadic {
+  const result = { n: -a.n, e: a.e }; lengths.set(result, { n: result.n, bits: bitLength(a) }); return result;
+}
 export function add(a: Dyadic, b: Dyadic): Dyadic {
   if (!a.n) return b;
   if (!b.n) return a;
   const e = Math.min(a.e, b.e);
-  if (Math.max(a.e - e + bits(a.n), b.e - e + bits(b.n)) > MAX_BITS) {
+  if (Math.max(a.e - e + bitLength(a), b.e - e + bitLength(b)) > MAX_BITS) {
     throw new Error('Orçamento de precisão excedido; reduza a distância entre escalas.');
   }
   return dyadic((a.n << BigInt(a.e - e)) + (b.n << BigInt(b.e - e)), e);
@@ -48,7 +63,7 @@ export function compare(a: Dyadic, b: Dyadic): number {
   if (a.n < 0n && b.n >= 0n) return -1;
   if (!a.n) return b.n > 0n ? -1 : 1;
   if (!b.n) return a.n > 0n ? 1 : -1;
-  const magnitude = (bits(a.n) + a.e) - (bits(b.n) + b.e);
+  const magnitude = (bitLength(a) + a.e) - (bitLength(b) + b.e);
   if (magnitude) return Math.sign(magnitude) * (a.n > 0n ? 1 : -1);
   const d = sub(a, b).n;
   return d > 0n ? 1 : d < 0n ? -1 : 0;
@@ -56,20 +71,31 @@ export function compare(a: Dyadic, b: Dyadic): number {
 /** Convert only AFTER cancellation. Infinity denotes a proven far-away value. */
 export function toNumber(a: Dyadic, relativeExponent = 0): number {
   if (!a.n) return 0;
-  const length = bits(a.n);
-  const discard = Math.max(0, length - 53);
+  const length = bitLength(a), exponent = a.e - relativeExponent;
+  if (exponent + length - 1 > 1023) return a.n < 0n ? -Infinity : Infinity;
   const magnitude = a.n < 0n ? -a.n : a.n;
-  const leading = Number(magnitude >> BigInt(discard));
-  const exponent = a.e + discard - relativeExponent;
-  // Split off mantissa, avoiding an intermediate underflow for subnormal numbers.
-  const v = (leading / 2 ** (Math.min(length, 53) - 1)) * 2 ** (exponent + Math.min(length, 53) - 1);
+  // Round once to the binary64 grid (including subnormals), ties to even.
+  const discard = Math.max(0, length - 53, -1074 - exponent);
+  if (discard > length) return a.n < 0n ? -0 : 0;
+  let leading = magnitude >> BigInt(discard);
+  if (discard) {
+    const remainder = magnitude - (leading << BigInt(discard));
+    const half = 1n << BigInt(discard - 1);
+    if (remainder > half || (remainder === half && (leading & 1n))) leading++;
+  }
+  const v = Number(leading) * 2 ** (exponent + discard);
   return a.n < 0n ? -v : v;
 }
+export const magnitudeExponent = (a: Dyadic) => a.n ? a.e + bitLength(a) - 1 : -Infinity;
 export const equal = (a: Dyadic, b: Dyadic) => a.n === b.n && a.e === b.e;
 export function ratio(a: Dyadic, b: Dyadic): number {
   if (!b.n) throw new Error('Divisão por zero.');
-  const ea = a.e + bits(a.n) - 1, eb = b.e + bits(b.n) - 1;
-  return (toNumber(a, ea) / toNumber(b, eb)) * 2 ** (ea - eb);
+  if (!a.n) return 0;
+  const ea = a.e + bitLength(a) - 1, eb = b.e + bitLength(b) - 1;
+  const mantissa = toNumber(a, ea) / toNumber(b, eb), delta = ea - eb;
+  if (delta > 2048) return Math.sign(mantissa) * Infinity;
+  if (delta < -2048) return Math.sign(mantissa) * 0;
+  return toNumber(shift(fromNumber(mantissa), delta));
 }
 export type PackedDyadic = [string, number];
 export const pack = (a: Dyadic): PackedDyadic => [a.n.toString(16), a.e];

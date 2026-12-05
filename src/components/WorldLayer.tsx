@@ -6,13 +6,19 @@ import { screenAt, type Camera, type Viewport } from '../engine/camera';
 import { inViewport, projectElement, type WorldElement, type InfiniteDocument } from '../engine/document';
 import { clipSegment, clipPolygon, type ExactPoint } from '../engine/clipping';
 import { VectorText } from './VectorText';
+import { WorldImage } from './WorldImage';
+import { AsyncCache } from '../engine/async-cache';
+import { useRetrySignal, type ErrorReporter } from './resource-retry';
 
 interface Template { html: string; bounds: [number, number, number, number] }
-const cache = new Map<WorldElement, { files: BinaryFiles; support: readonly WorldElement[]; promise: Promise<Template> }>();
+interface TemplateKey { assets: (BinaryFiles[string] | undefined)[]; support: readonly WorldElement[] }
+const keys = new WeakMap<WorldElement, TemplateKey>();
+const cache = new AsyncCache<TemplateKey, Template>({ entries: 600, weight: 16 * 2 ** 20, concurrency: 4, weigh: template => template.html.length * 2 + 128 });
 async function template(record: WorldElement, files: BinaryFiles, support: readonly WorldElement[]): Promise<Template> {
-  const hit = cache.get(record);
-  if (hit?.files === files && hit.support.length === support.length && hit.support.every((r, i) => r === support[i])) return hit.promise;
-  const promise = (async () => {
+  const assets = [record, ...support].filter(r => r.element.type === 'image').map(r => r.element.type === 'image' && r.element.fileId ? files[r.element.fileId] : undefined);
+  let key = keys.get(record);
+  if (!key || key.assets.length !== assets.length || key.assets.some((asset, i) => asset !== assets[i]) || key.support.length !== support.length || key.support.some((r, i) => r !== support[i])) { key = { assets, support }; keys.set(record, key); }
+  return cache.get(key, async () => {
     const el = structuredClone({ ...record.element, frameId: null, isDeleted: false as const });
     // Invisible dependencies preserve bound-text masks and container layout without
     // painting them twice. All are projected into THIS element's native scale.
@@ -23,22 +29,19 @@ async function template(record: WorldElement, files: BinaryFiles, support: reado
     });
     const bounds = getCommonBounds(elements);
     return { html: svg.innerHTML, bounds: [bounds[0] - 4, bounds[1] - 4, Number(svg.getAttribute('width')), Number(svg.getAttribute('height'))] as Template['bounds'] };
-  })();
-  cache.set(record, { files, support, promise });
-  if (cache.size > 600) cache.delete(cache.keys().next().value!);
-  return promise;
+  });
 }
-const NativeShape = memo(function NativeShape({ record, camera, view, files, support, onError }: { record: WorldElement; camera: Camera; view: Viewport; files: BinaryFiles; support: readonly WorldElement[]; onError: (message: string) => void }) {
+const NativeShape = memo(function NativeShape({ record, camera, view, files, support, onError }: { record: WorldElement; camera: Camera; view: Viewport; files: BinaryFiles; support: readonly WorldElement[]; onError: ErrorReporter }) {
   const [image, setImage] = useState<Template | null>(null);
-  const previousId = useRef(record.id);
+  const previousId = useRef(record.id), lastError = useRef(''), retry = useRetrySignal();
   const supportKey = support.map(r => `${r.id}:${r.revision}`).join('|');
   useEffect(() => {
     let alive = true;
     if (previousId.current !== record.id) setImage(null);
     previousId.current = record.id;
-    template(record, files, support).then(t => { if (alive) setImage(t); }).catch(error => { if (alive) onError(`Falha ao renderizar ${record.element.type}: ${String(error)}`); });
+    template(record, files, support).then(t => { if (alive) { setImage(t); if (lastError.current) { onError('', lastError.current); lastError.current = ''; } } }).catch(error => { if (alive) { lastError.current = `Falha ao renderizar ${record.id}: ${String(error)}`; onError(lastError.current); } });
     return () => { alive = false; };
-  }, [record, files, onError, supportKey]);
+  }, [record, files, onError, supportKey, retry]);
   if (!image) return null;
   const s = 2 ** (record.e - camera.e) * camera.z;
   const p = screenAt(camera, { x: add(record.x, shift(fromNumber(image.bounds[0]), record.e)), y: add(record.y, shift(fromNumber(image.bounds[1]), record.e)) }, view);
@@ -116,7 +119,7 @@ function FrameMask({ frame, camera, view, id, children }: { frame?: WorldElement
   const clipId = `atlas-frame-${id}`;
   return <g><defs><clipPath id={clipId}><rect x={x} y={y} width={Math.max(0, right - x)} height={Math.max(0, bottom - y)} /></clipPath></defs><g clipPath={`url(#${clipId})`}>{children}</g></g>;
 }
-export function WorldLayer({ doc, view, editingTextId, onError }: { doc: InfiniteDocument; view: Viewport; editingTextId: string | null; onError: (message: string) => void }) {
+export function WorldLayer({ doc, view, editingTextId, onError }: { doc: InfiniteDocument; view: Viewport; editingTextId: string | null; onError: ErrorReporter }) {
   return <svg className="world-layer" data-testid="world-layer" width={view.width} height={view.height} aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
     {[...doc.records.values()].filter(r => r.id !== editingTextId && inViewport(r, doc.camera, view)).map(record => {
       const s = 2 ** (record.e - doc.camera.e) * doc.camera.z;
@@ -130,7 +133,9 @@ export function WorldLayer({ doc, view, editingTextId, onError }: { doc: Infinit
       // retain the actual letter contours, including their holes and baselines.
       const shape = record.element.type === 'text'
         ? <VectorText record={record} camera={doc.camera} view={view} onError={onError}>{native}</VectorText>
-        : native ?? <GiantShape record={record} camera={doc.camera} view={view} />;
+        : record.element.type === 'image'
+          ? <WorldImage record={record} camera={doc.camera} view={view} file={record.element.fileId ? doc.files[record.element.fileId] : undefined} onError={onError} />
+          : native ?? <GiantShape record={record} camera={doc.camera} view={view} />;
       return <FrameMask key={record.id} id={record.id} frame={record.element.frameId ? doc.records.get(record.element.frameId) : undefined} camera={doc.camera} view={view}>{shape}</FrameMask>;
     })}
   </svg>;

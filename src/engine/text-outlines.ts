@@ -1,6 +1,7 @@
 import type { Font } from 'fontkit';
 import type { ExcalidrawTextElement } from '@excalidraw/excalidraw/element/types';
 import type { Point } from './camera';
+import { AsyncCache } from './async-cache';
 
 export interface OutlineSegment { points: Point[] }
 export interface GlyphOutline { contours: OutlineSegment[][] }
@@ -10,7 +11,13 @@ type FontManifest = Record<number, FontFile[]>;
 const base = () => window.EXCALIDRAW_ASSET_PATH || '/excalidraw/';
 let manifestPromise: Promise<FontManifest> | undefined;
 const fonts = new Map<string, Promise<Font>>();
-const layouts = new Map<string, Promise<TextOutline>>();
+const layouts = new AsyncCache<string, TextOutline>({ entries: 300, weight: 250_000, concurrency: 2, weigh: outline => outline.glyphs.reduce((sum, glyph) => sum + glyph.contours.reduce((n, contour) => n + contour.reduce((m, segment) => m + segment.points.length, 0), 0), 0) });
+const layoutKeys = new WeakMap<ExcalidrawTextElement, string>();
+export function textOutlineKey(el: ExcalidrawTextElement): string {
+  let key = layoutKeys.get(el);
+  if (!key) { key = JSON.stringify([el.text, el.fontFamily, el.fontSize, el.lineHeight, el.textAlign, el.width, el.height, el.angle]); layoutKeys.set(el, key); }
+  return key;
+}
 
 const metrics: Record<number, [number, number, number]> = {
   1: [1000, 886, -374], 2: [2048, 1577, -471], 3: [2048, 1900, -480],
@@ -45,39 +52,47 @@ async function loadFont(file: string): Promise<Font> {
   }
   return promise;
 }
-function rotate(p: Point, el: ExcalidrawTextElement): Point {
-  const cx = el.width / 2, cy = el.height / 2;
-  return { x: cx + (p.x - cx) * Math.cos(el.angle) - (p.y - cy) * Math.sin(el.angle), y: cy + (p.x - cx) * Math.sin(el.angle) + (p.y - cy) * Math.cos(el.angle) };
-}
+const familyNames: Record<number, string> = { 1: 'Virgil', 2: 'Helvetica', 3: 'Cascadia', 5: 'Excalifont', 6: 'Nunito', 7: 'Lilita One', 8: 'Comic Shanns', 9: 'Liberation Sans' };
 /** Layout is performed once in native units. Neither camera zoom nor screen font
  * limits participate. The same local WOFF2s are used by the SDK and the outlines. */
 async function build(el: ExcalidrawTextElement): Promise<TextOutline> {
+  if (el.text.length > 50_000) throw new Error('Texto acima de 50.000 caracteres; divida-o em blocos para preparar os contornos. O original foi preservado.');
   const index = await manifest();
   if (!index[el.fontFamily]) return { glyphs: [], complete: false };
   const candidates = [...index[el.fontFamily], ...index[100], ...index[9]];
   const pick = (char: string) => candidates.find(file => file.ranges.some(([a, b]) => char.codePointAt(0)! >= a && char.codePointAt(0)! <= b));
   const glyphs: GlyphOutline[] = [];
-  let complete = true;
+  let complete = true, controls = 0;
+  const cx = el.width / 2, cy = el.height / 2, cos = Math.cos(el.angle), sin = Math.sin(el.angle);
+  const rotate = (p: Point): Point => ({ x: cx + (p.x - cx) * cos - (p.y - cy) * sin, y: cy + (p.x - cx) * sin + (p.y - cy) * cos });
+  let measure: CanvasRenderingContext2D | null = null;
+  const measureSize = Math.min(128, Math.max(1, el.fontSize));
+  const missingAdvance = (text: string) => {
+    if (!measure) { measure = document.createElement('canvas').getContext('2d')!; measure.font = `${measureSize}px "${familyNames[el.fontFamily] ?? 'sans-serif'}"`; }
+    return measure.measureText(text).width * el.fontSize / measureSize;
+  };
   for (const [lineIndex, line] of el.text.replace(/\r\n?/g, '\n').split('\n').entries()) {
-    const runs: { file: string; text: string }[] = [];
+    const runs: { file: string | null; text: string }[] = [];
     for (const char of line) {
-      const file = pick(char);
-      if (!file) { complete = false; continue; }
-      if (runs.at(-1)?.file === file.file) runs.at(-1)!.text += char;
-      else runs.push({ file: file.file, text: char });
+      const file = pick(char)?.file ?? null;
+      if (!file) complete = false;
+      if (runs.length && runs.at(-1)!.file === file) runs.at(-1)!.text += char;
+      else runs.push({ file, text: char });
     }
     const shaped = await Promise.all(runs.map(async run => {
-      const font = await loadFont(run.file);
-      return { layout: font.layout(run.text), scale: el.fontSize / font.unitsPerEm };
+      if (!run.file) return { layout: null, scale: 1, advance: missingAdvance(run.text) };
+      const font = await loadFont(run.file), layout = font.layout(run.text), scale = el.fontSize / font.unitsPerEm;
+      return { layout, scale, advance: layout.advanceWidth * scale };
     }));
-    const width = shaped.reduce((sum, run) => sum + run.layout.advanceWidth * run.scale, 0);
+    const width = shaped.reduce((sum, run) => sum + run.advance, 0);
     // SVG direction=rtl + anchor=end for left-aligned RTL still places its left edge at x=0.
     let cursor = el.textAlign === 'center' ? (el.width - width) / 2 : el.textAlign === 'right' ? el.width - width : 0;
     const baseline = textBaseline(el) + lineIndex * el.fontSize * el.lineHeight;
-    for (const { layout, scale } of shaped) {
+    for (const { layout, scale, advance } of shaped) {
+      if (!layout) { cursor += advance; continue; }
       for (let i = 0; i < layout.glyphs.length; i++) {
         const glyph = layout.glyphs[i], pos = layout.positions[i];
-        const point = (x: number, y: number) => rotate({ x: cursor + (x + pos.xOffset) * scale, y: baseline - (y + pos.yOffset) * scale }, el);
+        const point = (x: number, y: number) => rotate({ x: cursor + (x + pos.xOffset) * scale, y: baseline - (y + pos.yOffset) * scale });
         const contours: OutlineSegment[][] = [];
         let contour: OutlineSegment[] = [], current: Point | null = null, start: Point | null = null;
         for (const { command, args } of glyph.path.commands) {
@@ -95,6 +110,8 @@ async function build(el: ExcalidrawTextElement): Promise<TextOutline> {
           }
         }
         if (contour.length) contours.push(contour);
+        controls += contours.reduce((sum, contour) => sum + contour.reduce((n, segment) => n + segment.points.length, 0), 0);
+        if (controls > 250_000) throw new Error('Contornos acima do orçamento por texto; divida-o em blocos. O original foi preservado.');
         if (contours.length) glyphs.push({ contours });
         cursor += pos.xAdvance * scale;
       }
@@ -103,12 +120,5 @@ async function build(el: ExcalidrawTextElement): Promise<TextOutline> {
   return { glyphs, complete };
 }
 export function textOutlines(el: ExcalidrawTextElement): Promise<TextOutline> {
-  const key = JSON.stringify([el.text, el.fontFamily, el.fontSize, el.lineHeight, el.textAlign, el.width, el.height, el.angle]);
-  let promise = layouts.get(key);
-  if (!promise) {
-    promise = build(el); layouts.set(key, promise);
-    if (layouts.size > 300) layouts.delete(layouts.keys().next().value!);
-    promise.catch(() => layouts.delete(key));
-  }
-  return promise;
+  return layouts.get(textOutlineKey(el), () => build(el));
 }

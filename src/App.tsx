@@ -3,7 +3,7 @@ import { Excalidraw, MainMenu, WelcomeScreen } from '@excalidraw/excalidraw';
 import type { ExcalidrawImperativeAPI } from '@excalidraw/excalidraw/types';
 import { InfiniteEditor } from './engine/editor';
 import { emptyDocument } from './engine/document';
-import { deserialize, loadLocal, serialize } from './engine/persistence';
+import { deserialize, loadLocal, serialize, exportLocalRecovery } from './engine/persistence';
 import { zoomLabel } from './engine/camera';
 import { WorldLayer } from './components/WorldLayer';
 import '@excalidraw/excalidraw/index.css';
@@ -112,9 +112,9 @@ export default function App() {
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
   }, [presentation, slide, showSlide]);
-  if (loadError) return <main className="loading"><h1>Seu atlas está protegido.</h1><p>{loadError}</p><button onClick={() => location.reload()}>Tentar novamente</button></main>;
+  if (loadError) return <main className="loading"><h1>Seu atlas está protegido.</h1><p>{loadError}</p><button onClick={() => location.reload()}>Tentar novamente</button><button onClick={() => { void exportLocalRecovery().catch(error => setLoadError(`Falha ao exportar a recuperação: ${String(error)}. Os dados não foram apagados.`)); }}>Exportar dados para recuperação</button></main>;
   if (!engine) return <main className="loading"><span className="brand-mark">∞</span><p>Abrindo seu atlas…</p></main>;
-  const doc = engine.doc;
+  const doc = engine.doc, nativeGeneration = engine.nativeGeneration;
   const saveBookmark = () => { engine.bookmark(viewName); setViewName(''); };
   const confirmReplace = () => !engine.count || confirm('Substituir o atlas atual? Exporte uma cópia antes de continuar, se quiser preservá-lo.');
   return <main className={`app ${presentation ? 'presenting' : ''}`}>
@@ -126,8 +126,9 @@ export default function App() {
       <div className="canvas-stage" ref={stageRef} data-testid="canvas-stage">
         <WorldLayer doc={doc} view={engine.view} editingTextId={engine.editingTextId} onError={engine.onError} />
         <Excalidraw
+          key={nativeGeneration}
           excalidrawAPI={connect}
-          onChange={(elements, state, files) => { try { engine.onChange(elements, state, files); } catch (error) { engine.onError(String(error)); } }}
+          onChange={(elements, state, files) => { if (nativeGeneration !== engine.nativeGeneration) return; try { engine.onChange(elements, state, files, nativeGeneration); } catch (error) { engine.onError(String(error)); } }}
           initialData={{ appState: { viewBackgroundColor: '#f8f7f4', currentItemFontFamily: 2, currentItemRoughness: 0, currentItemStrokeColor: '#343a40' } }}
           langCode="pt-BR"
           handleKeyboardGlobally
@@ -166,8 +167,8 @@ export default function App() {
       </aside>}
     </section>
     {presentation && <div className="presentation-bar"><button aria-label="Vista anterior" onClick={() => showSlide(slide - 1)}>←</button><span>{doc.bookmarks[slide]?.name} · {slide + 1}/{doc.bookmarks.length}</span><button aria-label="Próxima vista" onClick={() => showSlide(slide + 1)}>→</button><button onClick={() => setPresentation(false)}>Sair · Esc</button></div>}
-    {engine.error && <div className="error-toast" role="alert"><span>{engine.error}</span><button onClick={() => { engine.error = ''; render(); }}>Fechar</button></div>}
+    {engine.error && <div className="error-toast" role="alert"><span>{engine.error}</span><button onClick={() => { window.dispatchEvent(new Event('atlas-retry-resources')); if (engine.saveStatus === 'Falha ao salvar') void engine.flushSave(); }}>Tentar novamente</button><button onClick={() => { engine.error = ''; render(); }}>Fechar</button></div>}
     <input ref={inputRef} type="file" hidden accept=".json,.excalidraw" data-testid="import-file" onChange={async event => { const file = event.target.files?.[0]; event.target.value = ''; if (!file || !confirmReplace()) return; try { if (file.size > 100_000_000) throw new Error('Arquivo maior que 100 MB.'); await engine.importText(await file.text()); } catch (error) { engine.onError(String(error)); } }} />
-    {help && <div className="modal-backdrop" onClick={() => setHelp(false)}><section className="help-dialog" role="dialog" aria-modal="true" aria-label="Como usar o Atlas" onClick={e => e.stopPropagation()}><button className="close-dialog" aria-label="Fechar ajuda" onClick={() => setHelp(false)}>×</button><span className="eyebrow">EXCALIDRAW + ESPAÇO MULTIESCALA</span><h1>Entre nos detalhes.<br />Sem sair da ideia.</h1><div className="shortcuts"><p><kbd>Scroll</kbd><span>Aproximar e afastar sob o cursor</span></p><p><kbd>Espaço + arraste</kbd><span>Mover o canvas</span></p><p><kbd>+ / −</kbd><span>Zoom no centro da tela</span></p><p><kbd>Home</kbd><span>Voltar à origem</span></p><p><kbd>Ctrl + Z / Shift + Z</kbd><span>Desfazer / refazer entre escalas</span></p><p><kbd>Ctrl + S</kbd><span>Exportar todas as profundidades</span></p></div><p>As ferramentas do Excalidraw editam uma região local. Formas muito grandes ou pequenas continuam no documento; aproxime-se da escala delas para editar. O zoom pausa durante desenho ou edição de texto.</p><p><strong>Seus dados ficam neste navegador.</strong> Exporte um arquivo <code>.atlas.json</code> para guardar uma cópia completa. Exportações nativas representam apenas a cena local.</p><details><summary>Limites desta versão</summary><p>Não há colaboração WebSocket nesta versão. Textos muito ampliados usam os contornos vetoriais das fontes locais. Emojis do sistema e fontes personalizadas sem arquivo local ainda têm limitações. Outros objetos gigantes, como curvas e imagens, podem usar uma representação simplificada. Bindings entre escalas muito distantes, pinch de dois dedos e animações de apresentação ainda exigem integração adicional. A precisão é exata para posição/escala, mas a geometria local segue os números do Excalidraw. O limite prático é memória e processamento, não uma porcentagem fixa de zoom.</p></details><button className="primary" onClick={() => setHelp(false)}>Vamos explorar</button></section></div>}
+    {help && <div className="modal-backdrop" onClick={() => setHelp(false)}><section className="help-dialog" role="dialog" aria-modal="true" aria-label="Como usar o Atlas" onClick={e => e.stopPropagation()}><button className="close-dialog" aria-label="Fechar ajuda" onClick={() => setHelp(false)}>×</button><span className="eyebrow">EXCALIDRAW + ESPAÇO MULTIESCALA</span><h1>Entre nos detalhes.<br />Sem sair da ideia.</h1><div className="shortcuts"><p><kbd>Scroll</kbd><span>Aproximar e afastar sob o cursor</span></p><p><kbd>Espaço + arraste</kbd><span>Mover o canvas</span></p><p><kbd>+ / −</kbd><span>Zoom no centro da tela</span></p><p><kbd>Home</kbd><span>Voltar à origem</span></p><p><kbd>Ctrl + Z / Shift + Z</kbd><span>Desfazer / refazer entre escalas</span></p><p><kbd>Ctrl + S</kbd><span>Exportar todas as profundidades</span></p></div><p>As ferramentas do Excalidraw editam uma região local. Formas muito grandes ou pequenas continuam no documento; aproxime-se da escala delas para editar. O zoom pausa durante desenho ou edição de texto.</p><p><strong>Seus dados ficam neste navegador.</strong> Exporte um arquivo <code>.atlas.json</code> para guardar uma cópia completa. Exportações nativas representam apenas a cena local.</p><details><summary>Limites desta versão</summary><p>Não há colaboração WebSocket nesta versão. Textos muito ampliados usam os contornos vetoriais das fontes locais. Emojis do sistema e fontes personalizadas sem arquivo local ainda têm limitações. Imagens ampliadas preservam os pixels, recortes e cantos arredondados por amostragem limitada à tela; SVGs importados como imagem são rasterizados nesse modo. Curvas de outros objetos gigantes ainda podem ser simplificadas. Há orçamentos de contornos, resolução de imagens e memória, com aviso quando excedidos. Bindings entre escalas muito distantes, pinch de dois dedos e animações de apresentação ainda exigem integração adicional. A precisão é exata para posição/escala, mas a geometria local segue os números do Excalidraw. O limite prático é memória e processamento, não uma porcentagem fixa de zoom.</p></details><button className="primary" onClick={() => setHelp(false)}>Vamos explorar</button></section></div>}
   </main>;
 }

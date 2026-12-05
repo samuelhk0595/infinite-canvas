@@ -4,7 +4,7 @@ import type { ActionName } from '@excalidraw/excalidraw/actions/types';
 import { add, fromNumber, shift } from './dyadic';
 import { homeCamera, zoomAt, type Camera, type Point, type Viewport } from './camera';
 import { captureElement, DocumentHistory, elementSignature, sceneProjection, emptyDocument, type Element, type InfiniteDocument } from './document';
-import { deserialize, download, saveLocal, serialize } from './persistence';
+import { deserialize, download, saveLocal, serialize, MAX_RECORDS, MAX_BOOKMARKS } from './persistence';
 
 export class InfiniteEditor {
   doc: InfiniteDocument;
@@ -12,6 +12,9 @@ export class InfiniteEditor {
   api: ExcalidrawImperativeAPI | null = null;
   history = new DocumentHistory();
   epoch = 0;
+  nativeGeneration = 0;
+  private remountPending = false;
+  private readyWaiters: (() => void)[] = [];
   projectionCamera: Camera;
   baseline = new Map<string, Element>();
   pointerDown = false;
@@ -19,17 +22,22 @@ export class InfiniteEditor {
   saveStatus = 'Salvo neste navegador';
   error = '';
   onUpdate = () => {};
-  onError = (message: string) => { this.error = message; this.onUpdate(); };
+  onError = (message: string, replaces?: string) => { if (replaces != null && this.error !== replaces) return; this.error = message; this.onUpdate(); };
   private historyTimer?: ReturnType<typeof setTimeout>;
   private saveTimer?: ReturnType<typeof setTimeout>;
-  private saving: Promise<void> = Promise.resolve();
+  private saving: Promise<void> | null = null;
+  private pendingSave = false;
   private saveRevision = 0;
+  private baselineSignatures = new Map<string, string>();
+  private observedIds = new Set<string>();
+  private sdkFiles = new Map<string, { canonical: BinaryFiles[string]; nativeURL: string }>();
+  private saveError = '';
   private syncing = false;
   private ready = false;
   private lastScroll = { x: 0, y: 0, z: 1 };
   private loadedIds = new Set<string>();
   private resetCount = 0;
-  constructor(doc = emptyDocument()) { this.doc = doc; this.projectionCamera = doc.camera; }
+  constructor(doc = emptyDocument(), private persist: (text: string, files?: BinaryFiles) => Promise<void> = saveLocal) { this.doc = doc; this.projectionCamera = doc.camera; }
   get count() { return [...this.doc.records.values()].filter(r => !r.element.isDeleted).length; }
   get busy() {
     if (!this.api) return true;
@@ -49,10 +57,23 @@ export class InfiniteEditor {
     register('saveToActiveFile', 'Salvar atlas', () => this.exportDocument());
     register('saveFileToDisk', 'Salvar atlas', () => this.exportDocument());
     requestAnimationFrame(() => {
-      api.addFiles(Object.values(this.doc.files));
+      if (this.api !== api) return;
+      this.installFiles(api);
       this.ready = true;
       this.project();
+      this.remountPending = false;
+      for (const resolve of this.readyWaiters.splice(0)) resolve();
     });
+  }
+  private installFiles(api: ExcalidrawImperativeAPI) {
+    const syncing = this.syncing; this.syncing = true;
+    try {
+      // SDK SVG normalization mutates file objects. It is a local adaptation,
+      // not an edit of the canonical payload or an invalidation of our caches.
+      api.addFiles(Object.values(this.doc.files).map(file => structuredClone(file)));
+      const native = api.getFiles();
+      for (const [id, canonical] of Object.entries(this.doc.files)) this.sdkFiles.set(id, { canonical, nativeURL: native[id]?.dataURL ?? canonical.dataURL });
+    } finally { this.syncing = syncing; }
   }
   setView(view: Viewport) {
     if (view.width === this.view.width && view.height === this.view.height) return;
@@ -60,12 +81,14 @@ export class InfiniteEditor {
     if (this.api && this.ready && !this.busy) this.project();
     this.onUpdate();
   }
-  project() {
+  project(prepared?: Element[]) {
     if (!this.api || !this.ready) return;
     this.epoch++;
     this.projectionCamera = this.doc.camera;
-    const elements = sceneProjection(this.doc, this.view, this.epoch);
+    const elements = prepared ?? sceneProjection(this.doc, this.view, this.epoch);
     this.baseline = new Map(elements.map(el => [el.id, structuredClone(el)]));
+    this.baselineSignatures = new Map(elements.map(el => [el.id, elementSignature(el)]));
+    for (const id of this.doc.records.keys()) this.observedIds.add(id);
     const state = this.api.getAppState();
     const selectedElementIds = Object.fromEntries(Object.keys(state.selectedElementIds).filter(id => this.baseline.has(id)).map(id => [id, true as const]));
     for (const el of elements) this.loadedIds.add(el.id);
@@ -74,7 +97,7 @@ export class InfiniteEditor {
     if (this.loadedIds.size > 2000 && ++this.resetCount % 100 === 0 && !this.busy) {
       this.syncing = true;
       this.api.resetScene();
-      this.api.addFiles(Object.values(this.doc.files));
+      this.installFiles(this.api);
       this.loadedIds = new Set(elements.map(el => el.id));
       this.syncing = false;
     }
@@ -87,29 +110,48 @@ export class InfiniteEditor {
     this.api.history.clear();
     this.onUpdate();
   }
-  onChange = (elements: readonly Element[], state: AppState, files: BinaryFiles) => {
-    if (!this.api || !this.ready || this.syncing) return;
+  onChange = (elements: readonly Element[], state: AppState, files: BinaryFiles, generation = this.nativeGeneration) => {
+    if (!this.api || !this.ready || this.syncing || generation !== this.nativeGeneration) return;
     // onChange is asynchronous. Generation tags reject callbacks from old projections.
-    if (elements.some(el => this.doc.records.has(el.id) && el.customData?.__atlasEpoch != null && el.customData.__atlasEpoch !== this.epoch && el.customData.__atlasEpoch !== this.baseline.get(el.id)?.customData?.__atlasEpoch)) return;
+    if (elements.some(el => {
+      const known = this.observedIds.has(el.id) || this.doc.records.has(el.id);
+      const tag = el.customData?.__atlasEpoch;
+      if (known && tag != null && tag !== this.epoch && tag !== this.baseline.get(el.id)?.customData?.__atlasEpoch) return true;
+      return known && tag == null && !this.baseline.has(el.id) && !this.doc.records.has(el.id);
+    })) return;
+    // Clearing the native canvas is not a document operation. Explicit deletes
+    // arrive as tombstones; replacement goes through replace().
+    if (!elements.length && this.baseline.size) return;
+    if (this.doc.records.size + elements.length > MAX_RECORDS && this.doc.records.size + new Set(elements.filter(el => !el.isDeleted && !this.doc.records.has(el.id)).map(el => el.id)).size > MAX_RECORDS) {
+      this.onError('Limite de 100.000 registros atingido; exporte e divida o atlas antes de adicionar elementos.'); this.project(); return;
+    }
     let changed = false;
+    const nextBaseline = new Map<string, Element>(), nextSignatures = new Map<string, string>();
     const incomingIds = new Set(elements.map(el => el.id));
     const oldOrder = [...this.baseline.keys()].filter(id => incomingIds.has(id));
     const newOrder = elements.filter(el => this.baseline.has(el.id)).map(el => el.id);
     const reordered = oldOrder.some((id, i) => id !== newOrder[i]);
     if (reordered) this.history.begin(this.doc.records);
     for (const element of elements) {
-      const base = this.baseline.get(element.id);
-      if (base && elementSignature(base) === elementSignature(element)) continue;
-      if (!base && element.isDeleted && !this.doc.records.has(element.id)) continue;
+      const base = this.baseline.get(element.id), signature = elementSignature(element);
+      const unchanged = !!base && this.baselineSignatures.get(element.id) === signature;
+      nextBaseline.set(element.id, unchanged ? base : structuredClone(element));
+      nextSignatures.set(element.id, signature);
+      if (unchanged || (!base && element.isDeleted && !this.doc.records.has(element.id))) continue;
       this.history.begin(this.doc.records);
       const previous = this.doc.records.get(element.id);
-      this.doc.records.set(element.id, captureElement(element, this.projectionCamera, previous));
-      this.baseline.set(element.id, structuredClone(element));
+      this.doc.records.set(element.id, captureElement(element, this.projectionCamera, previous, base));
+      this.observedIds.add(element.id);
       changed = true;
     }
-    let filesChanged = false;
-    for (const [id, file] of Object.entries(files)) if (this.doc.files[id]?.dataURL !== file.dataURL) { filesChanged = true; break; }
-    if (filesChanged) { this.doc.files = { ...this.doc.files, ...files }; changed = true; }
+    const fileUpdates = Object.entries(files).filter(([id, file]) => {
+      const bridge = this.sdkFiles.get(id), canonical = this.doc.files[id];
+      return canonical?.dataURL !== file.dataURL && !(bridge?.canonical === canonical && bridge?.nativeURL === file.dataURL);
+    });
+    if (fileUpdates.length) {
+      this.doc.files = { ...this.doc.files, ...Object.fromEntries(fileUpdates.map(([id, file]) => [id, structuredClone(file)])) };
+      changed = true;
+    }
     const textId = state.editingTextElement?.id ?? null;
     const textChanged = textId !== this.editingTextId;
     this.editingTextId = textId;
@@ -130,13 +172,14 @@ export class InfiniteEditor {
     if (reordered) {
       const residentIds = new Set(elements.map(el => el.id));
       const queue = elements.map(el => this.doc.records.get(el.id)).filter(r => r != null);
+      let cursor = 0;
       this.doc.records = new Map([...this.doc.records.values()].map(r => {
-        const next = residentIds.has(r.id) ? queue.shift()! : r;
+        const next = residentIds.has(r.id) ? queue[cursor++]! : r;
         return [next.id, next];
       }));
       changed = true;
     }
-    this.baseline = new Map(elements.map(el => [el.id, structuredClone(el)]));
+    this.baseline = nextBaseline; this.baselineSignatures = nextSignatures;
     if (changed) {
       clearTimeout(this.historyTimer);
       this.historyTimer = setTimeout(() => { if (!this.pointerDown) { this.history.commit(this.doc.records); this.onUpdate(); } }, 600);
@@ -151,16 +194,16 @@ export class InfiniteEditor {
       this.commit();
       const camera = zoomAt(this.doc.camera, octaves, point, this.view);
       // Build before assigning, so allocation/resource errors preserve the last view.
-      sceneProjection({ ...this.doc, camera }, this.view, this.epoch + 1);
+      const prepared = sceneProjection({ ...this.doc, camera }, this.view, this.epoch + 1);
       this.doc.camera = camera;
-      this.project(); this.scheduleSave();
+      this.project(prepared); this.scheduleSave();
     } catch (error) { this.onError(String(error)); }
   }
   navigate(camera: Camera) {
     if (this.busy) return;
     try {
-      sceneProjection({ ...this.doc, camera }, this.view, this.epoch + 1);
-      this.commit(); this.doc.camera = { ...camera }; this.project(); this.scheduleSave();
+      const target = { ...camera }, prepared = sceneProjection({ ...this.doc, camera: target }, this.view, this.epoch + 1);
+      this.commit(); this.doc.camera = target; this.project(prepared); this.scheduleSave();
     } catch (error) { this.onError(String(error)); }
   }
   home() { this.navigate(homeCamera()); }
@@ -173,28 +216,33 @@ export class InfiniteEditor {
     this.doc.records = this.history.redo(this.doc.records); this.project(); this.scheduleSave();
   }
   bookmark(name: string) {
+    if (this.doc.bookmarks.length >= MAX_BOOKMARKS) { this.onError('Limite de 10.000 vistas atingido.'); return; }
     this.doc.bookmarks.push({ id: crypto.randomUUID(), name: name.trim() || `Vista ${this.doc.bookmarks.length + 1}`, camera: { ...this.doc.camera } });
     this.scheduleSave(); this.onUpdate();
   }
   removeBookmark(id: string) { this.doc.bookmarks = this.doc.bookmarks.filter(b => b.id !== id); this.scheduleSave(); this.onUpdate(); }
   replace(doc: InfiniteDocument) {
     sceneProjection(doc, this.view, this.epoch + 1); // fail before touching the current document
-    this.syncing = true;
-    this.api?.resetScene();
-    this.doc = doc; this.history.clear(); this.baseline.clear(); this.loadedIds.clear();
-    this.api?.addFiles(Object.values(doc.files));
-    this.syncing = false;
-    this.project(); this.scheduleSave();
+    // Every replacement is an ownership boundary, including equal/empty assets.
+    // Otherwise old untagged callbacks can overwrite new incarnations of an ID.
+    this.remountPending ||= !!this.api;
+    this.api = null; this.ready = false; this.nativeGeneration++; this.epoch++;
+    this.observedIds.clear(); this.sdkFiles.clear();
+    this.doc = doc; this.history.clear(); this.baseline.clear(); this.baselineSignatures.clear(); this.loadedIds.clear();
+    this.scheduleSave(); this.onUpdate();
+  }
+  private async awaitReady() {
+    if (this.remountPending) await new Promise<void>(resolve => this.readyWaiters.push(resolve));
   }
   async importText(text: string) {
     const data = JSON.parse(text);
-    if (data.type === 'atlas-infinite') return this.replace(deserialize(text));
+    if (data.type === 'atlas-infinite') { this.replace(deserialize(text)); await this.awaitReady(); return; }
     if (data.type !== 'excalidraw' || !Array.isArray(data.elements)) throw new Error('Escolha um arquivo .atlas.json ou .excalidraw.');
     const elements = restoreElements(data.elements, null, { repairBindings: true });
     const doc = emptyDocument();
     doc.files = data.files ?? {};
     for (const el of elements) doc.records.set(el.id, captureElement(el, homeCamera()));
-    this.replace(deserialize(serialize(doc)));
+    this.replace(deserialize(serialize(doc))); await this.awaitReady();
   }
   exportDocument() { this.commit(); download(new Blob([serialize(this.doc)], { type: 'application/json' }), `${this.doc.name}.atlas.json`); }
   exportView() {
@@ -202,17 +250,48 @@ export class InfiniteEditor {
     download(new Blob([JSON.stringify({ type: 'excalidraw', version: 2, source: 'atlas-infinite', elements, appState: { viewBackgroundColor: '#f8f7f4' }, files: this.doc.files })], { type: 'application/json' }), `${this.doc.name}-vista-local.excalidraw`);
   }
   scheduleSave() {
+    this.saveRevision++; // dirty revision, not merely the last started write
     this.saveStatus = 'Salvando…';
     clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => { void this.flushSave(); }, 350);
   }
   async flushSave() {
     clearTimeout(this.saveTimer);
-    const revision = ++this.saveRevision;
-    const text = serialize(this.doc);
-    this.saving = this.saving.catch(() => {}).then(() => saveLocal(text));
-    try { await this.saving; if (revision === this.saveRevision) { this.saveStatus = 'Salvo neste navegador'; this.onUpdate(); } }
-    catch { this.saveStatus = 'Falha ao salvar'; this.onError('Não foi possível salvar neste navegador. Exporte o atlas para não perder suas alterações.'); }
+    this.pendingSave = true;
+    if (!this.saving) {
+      let settle!: () => void;
+      const completion = new Promise<void>(resolve => { settle = resolve; });
+      this.saving = completion; // assign before any synchronous serialization failure
+      void (async () => {
+        try {
+          while (this.pendingSave) {
+            this.pendingSave = false;
+            const revision = this.saveRevision;
+            try {
+              const files = this.doc.files;
+              const text = serialize({ ...this.doc, files: {} });
+              await this.persist(text, files);
+              if (revision === this.saveRevision && !this.pendingSave) {
+                this.saveStatus = 'Salvo neste navegador';
+                if (this.error === this.saveError) this.error = '';
+                this.saveError = ''; this.onUpdate();
+              }
+            } catch (error) {
+              if (revision === this.saveRevision && !this.pendingSave) {
+                this.saveStatus = 'Falha ao salvar';
+                this.saveError = `Não foi possível salvar neste navegador. Exporte o atlas para preservar suas alterações. ${String(error)}`;
+                this.onError(this.saveError);
+              }
+            }
+          }
+        } finally {
+          // Release synchronously with the final queue check, before resolving:
+          // a flush arriving in the next microtask must start a new writer.
+          this.saving = null; settle();
+        }
+      })();
+      await completion;
+    } else await this.saving;
   }
   /** Deterministic diagnostics used by browser tests; never creates a second model. */
   addElements(elements: Element[]) {

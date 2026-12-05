@@ -133,3 +133,48 @@ test('resizing text at global depth 1200 and zooming further preserves the resiz
   expect(pixel(PNG.sync.read(await page.screenshot()), anchor.x, anchor.y)).toEqual([0, 0, 0]);
   expect(await snapshot(page)).toBe(before);
 });
+
+test('an unsupported emoji does not erase supported letters or collapse their spacing', async ({ page }) => {
+  await setup(page, 2, 'H😀H'); await hideEditor(page); await page.evaluate(() => window.__atlas!.zoom(4));
+  const anchor = await inkAnchor(page), before = await snapshot(page);
+  const spacing = await page.evaluate(async () => {
+    const path = '/src/engine/text-outlines.ts'; const { textOutlines } = await import(path);
+    const outline = await textOutlines(window.__atlas!.doc.records.get('font-test')!.element);
+    const left = (glyph: any) => Math.min(...glyph.contours.flat().flatMap((s: any) => s.points.map((p: any) => p.x)));
+    return { complete: outline.complete, glyphs: outline.glyphs.length, gap: left(outline.glyphs[1]) - left(outline.glyphs[0]) };
+  });
+  expect(spacing.complete).toBe(false); expect(spacing.glyphs).toBe(2); expect(spacing.gap).toBeGreaterThan(25);
+  await page.evaluate(anchor => window.__atlas!.zoom(1200, { x: anchor.x + .5, y: anchor.y + .5 - 66 }), anchor);
+  await expect(page.locator('[data-vector-text] path')).not.toHaveCount(0);
+  expect(pixel(PNG.sync.read(await page.screenshot()), anchor.x, anchor.y)).toEqual([0, 0, 0]);
+  await expect(page.getByRole('alert')).toContainText('glifos'); expect(await snapshot(page)).toBe(before);
+});
+
+test('offscreen glyphs in an 8000-character paragraph do not exhaust the viewport subdivision budget', async ({ page }) => {
+  await setup(page, 2, 'H'.repeat(8000)); await hideEditor(page); await page.evaluate(() => window.__atlas!.zoom(4));
+  const anchor = await inkAnchor(page), before = await snapshot(page);
+  await page.evaluate(async anchor => {
+    const e = window.__atlas!; e.zoom(1200, { x: anchor.x + .5, y: anchor.y + .5 - 66 });
+    for (let i = 0; i < 40; i++) { e.zoom(i % 2 ? -.25 : .25); await new Promise(requestAnimationFrame); }
+  }, anchor);
+  await expect(page.locator('[data-vector-text] path')).not.toHaveCount(0);
+  expect(pixel(PNG.sync.read(await page.screenshot()), anchor.x, anchor.y)).toEqual([0, 0, 0]);
+  await expect(page.getByRole('alert')).toHaveCount(0); expect(await snapshot(page)).toBe(before);
+});
+
+test('a failed font request can be retried without editing or reloading the document', async ({ page }) => {
+  await page.route('**/font-manifest.json', route => route.abort());
+  await page.goto('/'); await page.waitForFunction(() => window.__atlas?.api && window.__atlas.epoch >= 1);
+  await page.evaluate(async () => {
+    const e = window.__atlas!; await e.importText(JSON.stringify({ type: 'excalidraw', elements: [], files: {} }));
+    const sdkPath = '/node_modules/.vite/deps/@excalidraw_excalidraw.js', dyadicPath = '/src/engine/dyadic.ts';
+    const { convertToExcalidrawElements } = await import(sdkPath), { fromNumber } = await import(dyadicPath);
+    e.addElements(convertToExcalidrawElements([{ id: 'font-test', type: 'text', x: 0, y: 0, text: 'H', fontSize: 20, fontFamily: 2, strokeColor: '#000000' }], { regenerateIds: false }));
+    e.navigate({ x: fromNumber(2.5), y: fromNumber(10), e: -40, z: 1 });
+  });
+  await expect(page.getByRole('alert')).toContainText('preparar'); const before = await snapshot(page);
+  await page.unroute('**/font-manifest.json');
+  await page.getByRole('alert').getByRole('button', { name: 'Tentar novamente' }).click();
+  await expect(page.locator('[data-vector-text] path')).not.toHaveCount(0); await expect(page.getByRole('alert')).toHaveCount(0); await hideEditor(page);
+  expect(pixel(PNG.sync.read(await page.screenshot()), 582, 533)).toEqual([0, 0, 0]); expect(await snapshot(page)).toBe(before);
+});

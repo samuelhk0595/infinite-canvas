@@ -18,7 +18,10 @@ export function zoomAt(c: Camera, octaves: number, p: Point, view: Viewport): Ca
   const anchor = worldAt(c, p, view);
   const log = Math.log2(c.z) + octaves;
   const integer = Math.floor(log);
-  const z = 2 ** (log - integer), e = c.e - integer;
+  let z = 2 ** (log - integer), e = c.e - integer;
+  // A tiny negative log can round (log - floor(log)) to exactly 1.
+  // Renormalize that binary64 boundary rather than persisting forbidden z=2.
+  if (z >= 2) { z /= 2; e--; }
   if (!Number.isSafeInteger(e)) throw new Error('Limite de recursos da câmera atingido.');
   return {
     x: sub(anchor.x, shift(fromNumber((p.x - view.width / 2) / z), e)),

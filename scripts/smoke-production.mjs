@@ -57,8 +57,32 @@ try {
   const offset = (anchor.y * zoomed.width + anchor.x) * 4;
   assert.deepEqual(Array.from(zoomed.data.slice(offset, offset + 3)), [0, 0, 0], 'Ink must not move or disappear at 2^16');
   assert.equal(await page.getByRole('alert').count(), 0);
+  const raster = new PNG({ width: 64, height: 64 });
+  for (let i = 0; i < raster.data.length; i += 4) { raster.data[i] = 240; raster.data[i + 1] = 32; raster.data[i + 2] = 64; raster.data[i + 3] = 255; }
+  const dataURL = `data:image/png;base64,${PNG.sync.write(raster).toString('base64')}`;
+  await page.getByTestId('import-file').setInputFiles({ name: 'image.excalidraw', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({ type: 'excalidraw', files: { raster: { id: 'raster', dataURL, mimeType: 'image/png', created: 1 } }, elements: [{ id: 'image-smoke', type: 'image', x: -64, y: -64, width: 128, height: 128, fileId: 'raster', status: 'saved', scale: [-1, 1], roundness: { type: 2 } }] })) });
+  await page.locator('[data-world-id="image-smoke"] image').waitFor();
+  await page.getByRole('status').filter({ hasText: 'Salvo neste navegador' }).waitFor();
+  const initialImageDownload = page.waitForEvent('download'); await page.getByRole('button', { name: 'Exportar atlas', exact: true }).click();
+  const initialImage = JSON.parse(readFileSync(await (await initialImageDownload).path(), 'utf8'));
+  await page.mouse.move(550.5, 501.5);
+  for (let i = 0; i < 110; i++) { await page.mouse.wheel(0, -4320); await page.waitForTimeout(20); }
+  await page.locator('[data-image-flat]').waitFor();
+  const painted = PNG.sync.read(await page.screenshot({ ...screenshotOptions, path: '.local/production-vector-image.png' }));
+  const imageOffset = (501 * painted.width + 550) * 4;
+  assert.deepEqual([...painted.data.slice(imageOffset, imageOffset + 3)], [240, 32, 64], 'Extreme zoom must paint image pixels, not a proxy');
+  const imageDownload = page.waitForEvent('download'); await page.getByRole('button', { name: 'Exportar atlas', exact: true }).click();
+  const savedImage = JSON.parse(readFileSync(await (await imageDownload).path(), 'utf8'));
+  assert.ok(savedImage.camera.e < -1200); assert.equal(savedImage.files.raster.dataURL, dataURL);
+  assert.deepEqual(savedImage.records, initialImage.records, 'Navigation must not change the settled imported image');
+  assert.equal(savedImage.records[0].element.width, 128);
+  await page.getByRole('status').filter({ hasText: 'Salvo neste navegador' }).waitFor(); await page.reload();
+  await page.locator('[data-image-flat]').waitFor();
+  const reloaded = PNG.sync.read(await page.screenshot(screenshotOptions));
+  assert.deepEqual([...reloaded.data.slice(imageOffset, imageOffset + 3)], [240, 32, 64]);
+  assert.equal(await page.getByRole('alert').count(), 0); assert.equal(await page.evaluate(() => window.__atlas), undefined);
   assert.deepEqual(errors, []);
-  console.log('Production smoke passed: UI navigation, drawing at 2^1200, export/reload, extreme glyph pixel check, no diagnostic API or page errors.');
+  console.log('Production smoke passed: editing at 2^1200, export/reload, real-wheel glyph/image pixels, rounded image assets preserved, no diagnostic API or page errors.');
 } finally {
   await browser.close();
 }
