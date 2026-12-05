@@ -82,6 +82,7 @@ test('viewport rasterizer samples actual neighboring pixels instead of replacing
       const path = '/src/engine/dyadic.ts'; const { fromNumber } = await import(path);
       window.__atlas!.navigate({ x: fromNumber(-.5), y: fromNumber(0), e: -depth, z: 1 });
     }, depth);
+    if (depth === 8) await expect(page.locator('[data-image-renderer] canvas')).toHaveAttribute('data-image-sampling', 'bounded-canvas');
     for (const x of [200, 582, 900]) {
       const source = 31.75 + (x + .5 - 582) / (2 * 2 ** depth); // 128 displayed units / 64 source pixels
       const blue = Math.round(Math.max(0, Math.min(1, source - 31.5)) * 255);
@@ -200,4 +201,17 @@ test('overlapping viewport images obey the surface budget, retry when capacity i
   await page.evaluate(() => window.__atlas!.zoom(1188));
   await expect(page.locator('[data-image-flat]')).toHaveCount(10); await expect(page.locator('.world-layer canvas')).toHaveCount(0);
   expect((await stats()).pixels).toBe(0); await expectPixel(page, 582, 533, [128, 0, 128], 1);
+});
+
+test('strongly anisotropic images use the finite software fallback without changing their canonical geometry', async ({ page }) => {
+  await open(page); await imageScene(page, { gradient: true }); await cleanView(page);
+  await page.evaluate(async () => {
+    const path = '/src/engine/dyadic.ts'; const { fromNumber } = await import(path);
+    const e = window.__atlas!, r = e.doc.records.get('picture')!;
+    e.doc.records.set(r.id, { ...r, x: fromNumber(-500_000_000), element: { ...r.element, width: 1_000_000_000 } }); e.zoom(10);
+  });
+  const before = await snapshot(page);
+  await expect(page.locator('[data-image-renderer] canvas')).toHaveAttribute('data-image-sampling', 'software');
+  await expectPixel(page, 582, 533, [128, 0, 128], 1); await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(await snapshot(page)).toBe(before);
 });

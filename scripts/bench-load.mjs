@@ -5,9 +5,8 @@ import { dirname } from 'node:path';
 
 const output = process.argv.find(a => a.startsWith('--output='))?.slice(9) ?? '.local/load-results.json';
 const quick = process.argv.includes('--quick');
-const browser = await chromium.launch({ channel: 'chrome', headless: true });
-const results = { version: 1, mode: 'Vite development, headless Chrome, sequential workloads', at: new Date().toISOString(), browser: browser.version(), workloads: [] };
-const cases = quick ? [
+const selectedCase = process.argv.find(a => a.startsWith('--case='))?.slice(7);
+const cases = (quick ? [
   { name: 'mixed-1000', count: 1000, visible: 100, kind: 'mixed', steps: 24 },
   { name: 'long-text-5000', chars: 5000, kind: 'text', steps: 12 },
   { name: 'shared-images-200', count: 200, visible: 200, kind: 'image', steps: 24 },
@@ -22,10 +21,14 @@ const cases = quick ? [
   { name: 'long-text-5000', chars: 5000, kind: 'text', steps: 24 },
   { name: 'long-text-5000-depth1200', chars: 5000, kind: 'text', depth: 1200, steps: 16 },
   { name: 'image-depth-12', count: 1, visible: 1, kind: 'extreme', depth: 12, steps: 24 },
+  { name: 'image-depth-16', count: 1, visible: 1, kind: 'extreme', depth: 16, steps: 24 },
   { name: 'image-depth-1200', count: 1, visible: 1, kind: 'extreme', depth: 1200, steps: 24 },
   { name: 'image-depth-20000', count: 1, visible: 1, kind: 'extreme', depth: 20000, steps: 24 },
   { name: 'rounded-image-edge-20000', count: 1, visible: 1, kind: 'rounded', depth: 20000, steps: 24 },
-];
+]).filter(({ name }) => !selectedCase || name === selectedCase);
+if (!cases.length) throw new Error(`Unknown benchmark case: ${selectedCase}`);
+const browser = await chromium.launch({ channel: 'chrome', headless: true });
+const results = { version: 1, mode: 'Vite development, headless Chrome, sequential workloads', at: new Date().toISOString(), browser: browser.version(), workloads: [] };
 const percentile = (values, p) => [...values].sort((a, b) => a - b)[Math.min(values.length - 1, Math.floor(values.length * p))];
 try {
   for (const workload of cases) {
@@ -116,7 +119,7 @@ try {
     results.workloads.push(row); console.log(JSON.stringify(row));
     await context.close();
   }
-  if (!quick) {
+  if (!quick && !selectedCase) {
     const context = await browser.newContext(), page = await context.newPage();
     await page.goto(process.env.ATLAS_URL ?? 'http://127.0.0.1:5173');
     await page.waitForFunction(() => window.__atlas?.api && window.__atlas.epoch >= 1);

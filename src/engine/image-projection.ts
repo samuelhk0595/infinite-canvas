@@ -24,7 +24,9 @@ export function projectImage(record: WorldElement, camera: Camera, view: Viewpor
   const sx = ratio(shift(fromNumber(crop.width), camera.e - record.e), width) / camera.z * el.scale[0];
   const sy = ratio(shift(fromNumber(crop.height), camera.e - record.e), height) / camera.z * el.scale[1];
   const sourceAt = (p: Point) => ({ x: center.x + ((p.x - view.width / 2) * cos + (p.y - view.height / 2) * sin) * sx, y: center.y + (-(p.x - view.width / 2) * sin + (p.y - view.height / 2) * cos) * sy });
-  return { polygon, sourceAt, flat: Math.max(Math.abs(sx), Math.abs(sy)) * Math.max(view.width, view.height) < 1 / 1024 };
+  const norm = cos * cos + sin * sin;
+  const matrix = { a: cos / (sx * norm), b: sin / (sx * norm), c: -sin / (sy * norm), d: cos / (sy * norm), center };
+  return { polygon, sourceAt, matrix, flat: Math.max(Math.abs(sx), Math.abs(sy)) * Math.max(view.width, view.height) < 1 / 1024 };
 }
 const clamp = (n: number, low: number, high: number) => Math.max(low, Math.min(high, n));
 interface Pixels { data: Uint8ClampedArray; width: number; height: number; x: number; y: number; opaque: boolean }
@@ -84,7 +86,28 @@ export function paintImage(canvas: HTMLCanvasElement, image: ImageResource, reco
   const left = Math.max(0, Math.floor(Math.min(...polygon.map(p => p.x)))), top = Math.max(0, Math.floor(Math.min(...polygon.map(p => p.y))));
   const right = Math.min(canvas.width, Math.ceil(Math.max(...polygon.map(p => p.x)))), bottom = Math.min(canvas.height, Math.ceil(Math.max(...polygon.map(p => p.y))));
   if (right <= left || bottom <= top) return;
-  const pixels = readPixels(image, polygon.map(projection.sourceAt));
+  const sourcePoints = polygon.map(projection.sourceAt), matrix = projection.matrix;
+  // Let Canvas/Skia interpolate a small source patch when its transformed
+  // coordinates are safely bounded. The output surface and clip stay viewport
+  // sized; no giant SVG/raster target is allocated. Strong anisotropy falls back
+  // to the software sampler below instead of risking nonfinite transforms.
+  if (sourcePoints.every(p => Number.isFinite(p.x) && Number.isFinite(p.y))) {
+    const x = clamp(Math.floor(Math.min(...sourcePoints.map(p => p.x))) - 1, 0, image.width - 1);
+    const y = clamp(Math.floor(Math.min(...sourcePoints.map(p => p.y))) - 1, 0, image.height - 1);
+    const w = clamp(Math.ceil(Math.max(...sourcePoints.map(p => p.x))) + 1, x + 1, image.width) - x;
+    const h = clamp(Math.ceil(Math.max(...sourcePoints.map(p => p.y))) + 1, y + 1, image.height) - y;
+    const tx = view.width / 2 + matrix.a * (x - matrix.center.x) + matrix.c * (y - matrix.center.y);
+    const ty = view.height / 2 + matrix.b * (x - matrix.center.x) + matrix.d * (y - matrix.center.y);
+    const mapped = [[0, 0], [w, 0], [w, h], [0, h]].flatMap(([x, y]) => [matrix.a * x + matrix.c * y + tx, matrix.b * x + matrix.d * y + ty]);
+    if ([...mapped, matrix.a, matrix.b, matrix.c, matrix.d].every(n => Number.isFinite(n) && Math.abs(n) <= 2 ** 22)) {
+      canvas.dataset.imageSampling = 'bounded-canvas';
+      ctx.setTransform(matrix.a, matrix.b, matrix.c, matrix.d, tx, ty);
+      ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'low';
+      ctx.drawImage(image.image, x, y, w, h, 0, 0, w, h); return;
+    }
+  }
+  canvas.dataset.imageSampling = 'software';
+  const pixels = readPixels(image, sourcePoints);
   const scratch = document.createElement('canvas'); scratch.width = right - left; scratch.height = bottom - top;
   const out = scratch.getContext('2d')!, buffer = out.createImageData(scratch.width, scratch.height);
   const a = projection.sourceAt({ x: left + .5, y: top + .5 }), b = projection.sourceAt({ x: left + 1.5, y: top + .5 }), c = projection.sourceAt({ x: left + .5, y: top + 1.5 });
