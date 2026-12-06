@@ -117,7 +117,9 @@ export class InfiniteEditor {
       const known = this.observedIds.has(el.id) || this.doc.records.has(el.id);
       const tag = el.customData?.__atlasEpoch;
       if (known && tag != null && tag !== this.epoch && tag !== this.baseline.get(el.id)?.customData?.__atlasEpoch) return true;
-      return known && tag == null && !this.baseline.has(el.id) && !this.doc.records.has(el.id);
+      // A first-generation drawing may still be untagged while being edited.
+      // Once projected, only its tagged version belongs to the current frame.
+      return known && tag == null && (!this.baseline.has(el.id) || this.baseline.get(el.id)?.customData?.__atlasEpoch != null);
     })) return;
     // Clearing the native canvas is not a document operation. Explicit deletes
     // arrive as tombstones; replacement goes through replace().

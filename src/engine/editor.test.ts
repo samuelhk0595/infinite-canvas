@@ -35,6 +35,13 @@ describe('adapter generations and immutable baselines', () => {
     current.callback([{ ...tagged[0], id: 'legitimate-copy' }]);
     expect(editor.doc.records.has('legitimate-copy')).toBe(true);
   });
+  it('rejects pre-rebase untagged callbacks for both resident and virtualized drawings', () => {
+    for (const depth of [1, 20]) {
+      const { editor, callback } = rig(), fresh = rectangle('new'); callback([fresh]); editor.commit();
+      const before = editor.doc.records.get('new'); editor.zoom(depth); callback([fresh]);
+      expect(editor.doc.records.get('new')).toBe(before);
+    }
+  });
   it('rejects old untagged callbacks even when replacement reuses the same element IDs', () => {
     const { editor, callback } = rig(); callback([rectangle('same')]); editor.commit();
     const doc = emptyDocument(); doc.records.set('same', captureElement({ ...rectangle('same'), width: 999 }, homeCamera()));
