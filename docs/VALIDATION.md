@@ -1,16 +1,17 @@
 # Validação e decisões técnicas
 
-Executada em 2026-12-05, Windows, Node 22.22.3, Chrome instalado, Playwright 1.65.2.
+Atualizada para **v0.2.0** em 2026-12-05, Windows, Node 22.22.3, Chrome instalado, Playwright 1.65.2. A baseline aprovada `v0.1.0` permanece intacta.
 
 ## Resultado
 
 | Verificação | Resultado |
 | --- | --- |
 | `npm run build` | Aprovado (TypeScript + Vite) |
-| `npm test` | 24/24 |
-| `npm run test:e2e` | 28/28 |
+| `npm test` | 53/53 |
+| `npm run test:e2e` | 47/47 |
 | `npm run test:production` com preview ativo | Aprovado |
 | `npm audit` | 0 vulnerabilidades |
+| Benchmark, 3 execuções pareadas | 14 cenários por versão; pixels/invariância aprovados na versão nova |
 
 O build emite avisos conhecidos de diretivas `use client` de dependências Radix em uma aplicação cliente. Isso não impede o build. O SDK em desenvolvimento pode emitir um aviso de Permissions Policy relacionado a `unload`. Nenhum `pageerror` ocorreu nos cenários monitorados.
 
@@ -63,7 +64,9 @@ Teste independente da API de diagnóstico:
 3. Desenhar um novo retângulo com o mouse.
 4. Baixar o documento e verificar 25 elementos e o expoente correto do novo elemento.
 5. Recarregar e conferir que o documento foi restaurado.
-6. Confirmar que `window.__atlas` não existe em produção.
+6. Importar texto e verificar tinta após zoom por eventos reais de roda.
+7. Importar PNG com flip/cantos arredondados e ampliar por roda além de `2^1200`; verificar pixels, bytes do asset e registros canônicos, exportar e recarregar.
+8. Confirmar que `window.__atlas` não existe em produção e que não houve erro de página.
 
 ## Regressão de fontes em zoom extremo
 
@@ -95,11 +98,52 @@ Limites restantes: fontes personalizadas sem arquivo local, emojis fornecidos ap
 - **Bounds de linhas:** assumir dimensões positivas a partir da origem descartava linhas desenhadas da direita para a esquerda. Bounds consideram os pontos reais.
 - **Retenção do Store:** a biblioteca mantém tombstones de elementos virtualizados. Há reset controlado em estado ocioso depois de um volume grande de IDs visitados, sem apagar o modelo/histórico externo.
 
+## Revisão adicional de correção, carga e recursos
+
+### Matemática, projeção e adaptador
+
+- Conversão dyadic para `Number` com arredondamento ties-to-even, incluindo subnormais, e divisão sem overflow intermediário evitável.
+- Movimento capturado como delta exato da baseline: alterar propriedades não apaga resíduos de posição menores que o `double` local.
+- Normalização de zoom fracionário que arredondava para `z=2`, incluindo recuperação equivalente de arquivos locais antigos.
+- Uma construção de projeção por navegação; fila de dependências conserva o conjunto e a ordem carregados, inclusive ciclos e política de grupos.
+- Baselines incrementais continuam isoladas de mutações do SDK; arquivos são clonados nas duas direções. A normalização de SVG pelo SDK não modifica os bytes canônicos.
+- Toda substituição de documento cria uma geração nativa nova, mesmo com IDs/assets iguais ou vazios. Callbacks antigos, inclusive sem tag, não podem substituir o documento novo; copiar/colar continua aceito.
+- Callbacks vazios transitórios não apagam o documento. Exclusões explícitas seguem usando tombstones. Uma regressão reproduzida mostrou que o callback sem tag de um desenho recém-criado podia reduzir suas dimensões após um rebase: agora versões sem tag só continuam válidas enquanto a baseline daquele desenho também não tiver sido projetada/tagueada. A proteção cobre objetos residentes e virtualizados.
+
+### Persistência e recuperação
+
+- Escritor coalescente: uma gravação ativa e somente o estado pendente mais recente; dirty revision atualizada quando o salvamento é solicitado.
+- Regressão específica da janela de microtasks no encerramento do escritor: um pedido tardio não fica sem gravação nem recebe conclusão prematura.
+- Falhas síncronas/assíncronas e erros supersedidos; sucesso apaga somente o erro pertencente àquela operação, sem esconder falhas não relacionadas.
+- Assets separados de metadados em transação IndexedDB; navegação não regrava payloads iguais. Teste com duas abas e IDs de arquivo coincidentes confirma que vence o último salvamento completo, sem mistura de assets.
+- Importação malformada de elemento fora da escala editável é rejeitada antes de substituir/autosalvar o documento atual. Limites consistentes para records, bookmarks e tamanho serializado.
+- Migração de JSON local legado e câmera `z=2`; exportação bruta de recuperação mantém o registro corrompido intacto após nova recarga.
+
+### Texto e imagens
+
+- Parágrafo com 8 mil caracteres e glifos suportados ao lado de emoji não suportado; navegação profunda não esgota o orçamento só por percorrer glifos invisíveis.
+- Pedido de fonte que falha pode ser repetido pela interface, sem editar/recarregar o documento.
+- Imagens verificadas por **pixels** em tamanhos ordinários e em `2^1200`/`2^20000`: crop, ambos os flips, rotação, alpha e limites externos.
+- Gradiente entre pixels-fonte confrontado com valores bilineares esperados: o renderer não substitui genericamente imagens por uma cor plana. Caminhos de Canvas limitado e fallback por software anisotrópico exercitados separadamente.
+- Roda real em rajadas conserva os assets, o modelo, a cor sob o cursor e o salvamento; exportação/recarga não produz a antiga falha de câmera.
+- Cantos arredondados visíveis no tamanho normal e próximo de um ponto circular racional 3–4–5 até 20 mil níveis; testes unitários incluem dimensões subnormais e geometria exata da borda.
+- Decodificações canceladas não consomem a capacidade necessária por uma imagem visível. Nova aquisição não recebe o recurso descartado de uma entrada antiga ainda pendente.
+- Falta temporária de capacidade libera/retoma recursos; falha transitória de imagem permite **Tentar novamente** sem remount ou alteração canônica.
+- Vinte imagens sobrepostas respeitam o orçamento agregado de superfícies, mostram erro explícito quando necessário e retomam as imagens bloqueadas ao liberar espaço. Em profundidade subpixel, os Canvas são liberados e substituídos por polígonos realmente amostrados.
+- Oitenta substituições com assets/IDs distintos: retenção ociosa e metadados da geração anterior permanecem limitados; não há crescimento ilimitado do conjunto de IDs observados entre documentos.
+- Cinco mil registros mistos sobrevivem a navegação entre ±20 mil níveis, edição local, undo e recarga. O benchmark adicional mede até 20 mil registros.
+
+### Desempenho e conclusões honestas
+
+As medições repetidas, dados completos, melhorias, aumento de memória e cenários sem ganho estão em [PERFORMANCE.md](PERFORMANCE.md) e [PERFORMANCE-RESULTS.json](PERFORMANCE-RESULTS.json). A baseline não pintava imagens nos três cenários mais extremos; seu tempo menor não conta como vantagem comparável. Uma regressão intermediária de interpolação por software foi medida e corrigida antes da rodada final.
+
+Esses testes não provam segurança contra todo arquivo hostil, ausência de vazamentos em sessões indefinidas, compatibilidade integral de animações/SVGs, desempenho em dispositivos móveis ou comportamento de outros navegadores.
+
 ## Conclusão da hipótese
 
 **A API pública sozinha, com rescaling de todos os elementos, não oferece fidelidade integral.** A implementação usa o SDK como editor local, mas não como proprietário do documento ou renderizador estático global. A renderização nativa em SVG e a aritmética exata contornam os principais problemas sem modificar a distribuição do Excalidraw.
 
-Isso valida um caminho funcional para desenho multiescala e apresentações, **não** a hipótese de compatibilidade perfeita com todas as operações em qualquer distância de escala. Curvas/imagens gigantes, glifos sem fonte local, bindings de profundidades muito distantes, gestos touchscreen e colaboração continuam explicitamente fora da cobertura garantida. Consulte [README.md](../README.md#limites-conhecidos--importantes).
+Isso valida um caminho funcional para desenho multiescala e apresentações, **não** a hipótese de compatibilidade perfeita com todas as operações em qualquer distância de escala. Curvas de formas gigantes, fidelidade vetorial/animação de imagens importadas, glifos sem fonte local, bindings de profundidades muito distantes, gestos touchscreen e colaboração continuam fora da cobertura garantida. Imagens raster gigantes agora possuem cobertura específica de amostragem, clipping, recursos e pixels. Consulte [README.md](../README.md#limites-conhecidos--importantes).
 
 ## Artefatos
 
@@ -108,4 +152,8 @@ Isso valida um caminho funcional para desenho multiescala e apresentações, **n
 - Screenshots do smoke de produção: `.local/production-overview.png` e `.local/production-depth1200.png`.
 - Log da verificação inicial: `.local/check.log`.
 - Log da verificação com a correção de fontes: `.local/check-fonts.log`.
-- Screenshot de pixels do texto extremo em produção: `.local/production-vector-font.png`.
+- Screenshots de pixels extremos em produção: `.local/production-vector-font.png` e `.local/production-vector-image.png`.
+- Relatório comparativo versionado: `docs/PERFORMANCE-RESULTS.json`.
+- Logs/dados temporários das rodadas finais: `.local/review-final-check.log`, `.local/final-benchmark-runs.log` e `.local/final-{baseline,optimized}-{1,2,3}.json`.
+
+Artefatos sob `.local/`, relatórios HTML e traces são gerados localmente, não publicados com dados pessoais.
